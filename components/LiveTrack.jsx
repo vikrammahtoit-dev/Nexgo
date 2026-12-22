@@ -4,6 +4,7 @@ import { assignInBatches } from '@/lib/assignBatches';
 import { askConfirm } from '@/lib/dialog';
 import { useSellerSession } from '@/lib/useSellerSession';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { apiFetch, ApiError } from '@/lib/api';
 import { useAppState } from '@/lib/AppStateContext';
 import * as T from '@/lib/theme';
@@ -61,7 +62,7 @@ const TABS = [
   ['lost', 'Lost', (r) => r.state === 'lost' || r.rto_status === 'lost'],
   ['cancelled', 'Cancelled', (r) => r.state === 'cancelled'],
   // Shown only while something needs fixing (an order with a missing or wrong detail, or a parcel the courier cancelled): without it such orders were invisible everywhere.
-  ['failed', 'Needs fixing', (r) => r.state === 'failed'],
+  ['failed', 'Channel orders', (r) => r.state === 'failed'],
 ];
 const CHANNELS = [['single', 'Single created'], ['bulk_upload', 'Bulk upload'], ['shopify', 'Shopify'], ['amazon', 'Amazon'], ['woocommerce', 'WooCommerce'], ['opencart', 'OpenCart'], ['magento', 'Magento']];
 const channelName = (c) => (CHANNELS.find(([k]) => k === c) || [null, title(c || 'single')])[1];
@@ -70,7 +71,7 @@ const WHATSAPP = { not_sent: 'Not sent', sent: 'Sent', delivered: 'Delivered', r
 const waTone = (w) => (w === 'read' || w === 'delivered' ? T.GREEN : w === 'failed' ? T.RED : w === 'sent' ? T.ACCENT : T.TEXT_MUTED);
 
 const tone = (state) => (state === 'delivered' || state === 'ready' ? T.GREEN : state === 'ndr' || RTO.includes(state) ? T.AMBER : state === 'cancelled' || state === 'failed' || state === 'lost' ? T.RED : T.ACCENT);
-const label = (state) => (state === 'failed' ? 'Needs fixing' : state === 'ready' ? 'Ready to ship' : state === 'rto_in_transit' ? 'RTO in transit' : state === 'rto' ? 'RTO' : state === 'ndr' ? 'NDR' : title(state));
+const label = (state) => (state === 'failed' ? 'Channel orders' : state === 'ready' ? 'Ready to ship' : state === 'rto_in_transit' ? 'RTO in transit' : state === 'rto' ? 'RTO' : state === 'ndr' ? 'NDR' : title(state));
 
 function Pill({ state }) {
   const c = tone(state);
@@ -110,7 +111,7 @@ const copyText = (text, showToast, done) => { navigator.clipboard?.writeText(tex
 
 // Auto-assign couriers to not-yet-shipped orders using the seller's courier priority list (Settings > Courier rules).
 
-function Detail({ shipment, mobile, onClose, reload, onChoose }) {
+function Detail({ shipment, mobile, onClose, reload, onChoose, onEdit }) {
   const { showToast, nav } = useAppState();
   const [events, setEvents] = useState(null);
   const cancellable = ['booked', 'pickup_pending', 'pickup_scheduled'].includes(shipment.state);
@@ -144,7 +145,7 @@ function Detail({ shipment, mobile, onClose, reload, onChoose }) {
     ['Payment', shipment.payment_mode === 'cod' ? `COD ${inr(shipment.cod_amount_paise)}` : 'Prepaid'],
     ['Products', `${shipment.product_names || '—'} (qty ${shipment.quantity ?? 0})`],
     ['Weight', `${kg(shipment.total_weight_g)} dead · ${kg(shipment.chargeable_weight_g)} billed`],
-    ['Freight charge', isUnassigned(shipment) ? '—' : inr(shipment.shipping_charge_paise)],
+    ['Charge before GST', isUnassigned(shipment) ? '—' : inr(shipment.shipping_charge_paise)],
     ['WhatsApp', WHATSAPP[shipment.whatsapp_status] || 'Not sent'],
     ['Order value', inr(shipment.subtotal_paise)],
     ['Booked', stamp(shipment.booked_at)],
@@ -162,14 +163,14 @@ function Detail({ shipment, mobile, onClose, reload, onChoose }) {
       </div>
       {(() => { const n = courierNote(shipment); return n ? <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${n.tone}14`, color: n.tone, fontSize: 12.5, fontWeight: 650 }}>{n.text}</div> : null; })()}
       {delayed && <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${T.RED}12`, color: T.RED, fontSize: 12.5, fontWeight: 650 }}>Past its promised delivery date ({day(shipment.promised_delivery_at)}).</div>}
-      {failedOrder ? (shipment.state === 'ready' ? <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${T.GREEN}14`, color: T.TEXT, fontSize: 12.5, fontWeight: 650 }}>This order is ready. Click “Book now” in the list to choose a courier.</div> : <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${T.RED}12`, color: T.RED, fontSize: 12.5, fontWeight: 650 }}>This order needs fixing before a courier can be booked. Correct the order details (mobile number, address, pincode, weight and size), then book a courier.</div>) : <Progress state={shipment.state} />}
+      {failedOrder ? (shipment.state === 'ready' ? <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${T.GREEN}14`, color: T.TEXT, fontSize: 12.5, fontWeight: 650 }}>This order is ready. Click “Book now” in the list to choose a courier.</div> : <div style={{ marginTop: 12, padding: '8px 10px', borderRadius: 8, background: `${T.RED}12`, color: T.RED, fontSize: 12.5, fontWeight: 650 }}>This order needs fixing before a courier can be booked. Click “Edit order” below, correct the details (mobile number, address, pincode, weight and size) and save — a courier is assigned right after.</div>) : <Progress state={shipment.state} />}
       <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '12px 14px', margin: '14px 0', paddingTop: 14, borderTop: `1px solid ${T.DIVIDER}` }}>
         {facts.map(([k, v]) => (
           <div key={k} style={{ minWidth: 0 }}><span style={{ color: T.TEXT_MUTED, fontSize: 10.5, fontWeight: 800, letterSpacing: '.07em', textTransform: 'uppercase' }}>{k}</span><div style={{ marginTop: 4, color: T.TEXT, fontSize: 13, fontWeight: 620, wordBreak: 'break-word' }}>{v}</div></div>
         ))}
       </div>
       <div style={{ display: 'flex', gap: 7, flexWrap: 'wrap', marginBottom: 14 }}>
-        {failedOrder ? <Btn primary onClick={() => onChoose([shipment])}>Choose courier</Btn> : <><Btn primary onClick={() => openDocs('label', [shipment.id], showToast)}>Print label</Btn><Btn onClick={() => openDocs('invoice', [shipment.id], showToast)}>Invoice</Btn><Btn onClick={() => copyText(shipment.awb, showToast, 'AWB copied')}>Copy AWB</Btn></>}
+        {failedOrder ? <>{shipment.state === 'ready' && <Btn primary onClick={() => onChoose([shipment])}>Choose courier</Btn>}<Btn primary={shipment.state === 'failed'} onClick={() => onEdit(shipment)}>{shipment.state === 'failed' ? 'Edit order' : 'Edit'}</Btn></> : <><Btn primary onClick={() => openDocs('label', [shipment.id], showToast)}>Print label</Btn><Btn onClick={() => openDocs('invoice', [shipment.id], showToast)}>Invoice</Btn><Btn onClick={() => copyText(shipment.awb, showToast, 'AWB copied')}>Copy AWB</Btn></>}
         {cancellable && <Btn danger loading={cancelling} onClick={cancelShipment}>Cancel shipment</Btn>}
         {shipment.state === 'ndr' && <Btn onClick={() => nav('ndr')}>Resolve NDR</Btn>}
         {RTO.includes(shipment.state) && <Btn onClick={() => nav('rto')}>View RTO</Btn>}
@@ -192,6 +193,52 @@ function Detail({ shipment, mobile, onClose, reload, onChoose }) {
 const HEAD = { padding: '10px 12px', textAlign: 'left', fontSize: 10.5, letterSpacing: '.07em', textTransform: 'uppercase', color: T.TEXT_MUTED, background: 'var(--nx-table-head-bg)', whiteSpace: 'nowrap' };
 const CELL = { padding: '12px', borderTop: `1px solid ${T.DIVIDER}`, fontSize: 13, color: T.TEXT, verticalAlign: 'top' };
 const SUB = { display: 'block', marginTop: 3, color: T.TEXT_MUTED, fontSize: 11.5 };
+
+// "⋮" menu at the end of a Track row. Drawn in a portal at the button's position so the table's scroll box cannot clip it.
+function RowMenu({ label, items }) {
+  const [at, setAt] = useState(null);
+  const btn = useRef(null);
+  useEffect(() => {
+    if (!at) return undefined;
+    const close = (e) => { if (!e.target.closest?.('[data-row-menu]')) setAt(null); };
+    const esc = (e) => { if (e.key === 'Escape') { setAt(null); btn.current?.focus(); } };
+    document.addEventListener('mousedown', close); document.addEventListener('keydown', esc); window.addEventListener('scroll', close, true);
+    return () => { document.removeEventListener('mousedown', close); document.removeEventListener('keydown', esc); window.removeEventListener('scroll', close, true); };
+  }, [at]);
+  const toggle = () => { if (at) return setAt(null); const b = btn.current.getBoundingClientRect(); setAt({ top: b.bottom + 4, right: window.innerWidth - b.right }); };
+  return (
+    <>
+      <button ref={btn} type="button" data-row-menu aria-label={label} aria-haspopup="menu" aria-expanded={!!at} onClick={toggle} style={{ height: 32, width: 32, borderRadius: 8, border: `1px solid ${T.BORDER}`, background: T.SURFACE, color: T.TEXT, cursor: 'pointer', fontSize: 18, lineHeight: 1, fontWeight: 700 }}>⋮</button>
+      {at && createPortal(
+        <div role="menu" data-row-menu style={{ position: 'fixed', top: at.top, right: at.right, zIndex: 120, minWidth: 170, padding: 4, borderRadius: 10, background: T.SURFACE, border: `1px solid ${T.BORDER}`, boxShadow: '0 10px 28px rgba(8,16,30,.16)' }}>
+          {items.map((it) => (
+            <button key={it.label} type="button" role="menuitem" disabled={it.disabled} title={it.disabled ? it.hint : undefined} onClick={() => { setAt(null); it.onClick(); }}
+              style={{ display: 'block', width: '100%', textAlign: 'left', padding: '8px 10px', border: 0, borderRadius: 6, background: 'transparent', cursor: it.disabled ? 'not-allowed' : 'pointer', opacity: it.disabled ? 0.45 : 1, color: it.danger ? T.RED : T.TEXT, fontSize: 13, fontWeight: 600 }}>{it.label}</button>
+          ))}
+        </div>, document.body)}
+    </>
+  );
+}
+
+const addressOf = (r) => [r.customer_address1, r.customer_address2, r.customer_landmark].filter(Boolean).join(', ');
+
+// Eye icon next to the customer name: the full address on hover or keyboard focus, so the table stays narrow.
+function AddressPeek({ r }) {
+  const [open, setOpen] = useState(false);
+  const street = addressOf(r);
+  if (!street) return null; // not loaded, or hidden by the member's permissions
+  const full = [street, r.customer_city, r.customer_state, r.customer_pincode].filter(Boolean).join(', ');
+  return (
+    <span style={{ position: 'relative', display: 'inline-block', marginLeft: 6, verticalAlign: 'middle' }} onMouseEnter={() => setOpen(true)} onMouseLeave={() => setOpen(false)} onClick={(e) => e.stopPropagation()}>
+      <button type="button" aria-label={`Address of ${r.customer_name}: ${full}`} onFocus={() => setOpen(true)} onBlur={() => setOpen(false)} style={{ border: 0, background: 'transparent', padding: 0, cursor: 'help', color: T.TEXT_MUTED, lineHeight: 0 }}>
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" aria-hidden="true"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7S1 12 1 12z" /><circle cx="12" cy="12" r="3" /></svg>
+      </button>
+      {open && <span role="tooltip" style={{ position: 'absolute', zIndex: 30, top: 20, left: -8, width: 260, padding: '10px 12px', borderRadius: 8, background: T.SURFACE, border: `1px solid ${T.BORDER}`, boxShadow: '0 8px 24px rgba(8,16,30,.14)', color: T.TEXT, fontSize: 12.5, fontWeight: 500, lineHeight: 1.45, whiteSpace: 'normal' }}>
+        <b style={{ display: 'block', marginBottom: 2 }}>{r.customer_name}{r.customer_phone ? ` · ${r.customer_phone}` : ''}</b>{full}
+      </span>}
+    </span>
+  );
+}
 
 export default function LiveTrack({ mobile }) {
   const { me } = useSellerSession();
@@ -346,10 +393,10 @@ export default function LiveTrack({ mobile }) {
   const exportRows = async () => {
     if (!canExport) return showToast('Your account does not have permission to export shipments.', 'error');
     const source = picked.size ? await fullPicked() : await fetchAll();
-    const head = ['Channel', 'Order ID', 'NEXGO order ID', 'Date', 'Payment method', 'COD amount INR', 'Order value INR', 'Customer', 'Phone', 'City', 'Pincode', 'Carrier', 'Service', 'Mode', 'AWB', 'WhatsApp status', 'Status', 'Pickup warehouse', 'Products', 'Qty', 'Dead weight kg', 'Billed weight kg', 'Freight INR', 'Last scan', 'Last scan location', 'Last scan time', 'Expected delivery', 'Delivered', 'Delayed', 'Tags'];
-    const body = source.map((r) => [channelName(r.channel), r.order_number, r.nexgo_order_id, stamp(r.booked_at), r.payment_mode === 'cod' ? 'COD' : 'Prepaid', r.payment_mode === 'cod' ? r.cod_amount_paise / 100 : 0, r.subtotal_paise / 100, r.customer_name, r.customer_phone, r.customer_city, r.customer_pincode, r.courier_name || '', r.service_name || '', r.service_type ? modeOf(r) : '', r.awb || '', WHATSAPP[r.whatsapp_status] || 'Not sent', label(r.state), r.warehouse_name, r.product_names, r.quantity, r.total_weight_g / 1000, r.chargeable_weight_g / 1000, r.shipping_charge_paise / 100, r.last_description || '', r.last_location || '', r.last_event_at ? stamp(r.last_event_at) : '', day(r.promised_delivery_at), r.delivered_at ? stamp(r.delivered_at) : '', isDelayed(r) ? 'Yes' : 'No', (r.tags || []).join(', ')]);
-    // Customer name and phone only leave the app for members with Export Customer Details.
-    const safeBody = canExportCustomer ? body : body.map((row) => row.map((cell, i) => (i === 7 || i === 8 ? '' : cell)));
+    const head = ['Channel', 'Order ID', 'NEXGO order ID', 'Date', 'Payment method', 'COD amount INR', 'Order value INR', 'Customer', 'Phone', 'Address', 'City', 'State', 'Pincode', 'Carrier', 'Service', 'Mode', 'AWB', 'WhatsApp status', 'Status', 'Pickup warehouse', 'Products', 'Qty', 'Dead weight kg', 'Billed weight kg', 'Freight INR', 'Last scan', 'Last scan location', 'Last scan time', 'Expected delivery', 'Delivered', 'Delayed', 'Tags'];
+    const body = source.map((r) => [channelName(r.channel), r.order_number, r.nexgo_order_id, stamp(r.booked_at), r.payment_mode === 'cod' ? 'COD' : 'Prepaid', r.payment_mode === 'cod' ? r.cod_amount_paise / 100 : 0, r.subtotal_paise / 100, r.customer_name, r.customer_phone, addressOf(r), r.customer_city, r.customer_state || '', r.customer_pincode, r.courier_name || '', r.service_name || '', r.service_type ? modeOf(r) : '', r.awb || '', WHATSAPP[r.whatsapp_status] || 'Not sent', label(r.state), r.warehouse_name, r.product_names, r.quantity, r.total_weight_g / 1000, r.chargeable_weight_g / 1000, r.shipping_charge_paise / 100, r.last_description || '', r.last_location || '', r.last_event_at ? stamp(r.last_event_at) : '', day(r.promised_delivery_at), r.delivered_at ? stamp(r.delivered_at) : '', isDelayed(r) ? 'Yes' : 'No', (r.tags || []).join(', ')]);
+    // Customer name, phone and street address only leave the app for members with Export Customer Details.
+    const safeBody = canExportCustomer ? body : body.map((row) => row.map((cell, i) => (i >= 7 && i <= 9 ? '' : cell)));
     await saveRows([head, ...safeBody], `shipments-${isoDay(new Date())}`, exportFormat, 'Shipments');
     showToast(`${source.length} shipments exported (${exportFormat === 'xlsx' ? 'Excel' : 'CSV'})`);
   };
@@ -376,8 +423,9 @@ export default function LiveTrack({ mobile }) {
   // Orders that never got a courier: nothing was booked, so nothing is charged or refunded.
   // Clone = a fresh unshipped copy under a new order number (<number>-C1, -C2 ...); works on any order, shipped or not. Edit = one order that has no courier yet.
   const orderIdOf = (r) => (isUnassigned(r) || r.kind === 'order' ? r.id : r.order_id);
-  const cloneSelected = async () => {
-    const ids = [...new Set((await fullPicked()).map(orderIdOf).filter(Boolean))];
+  const cloneSelected = async () => cloneRows(await fullPicked());
+  const cloneRows = async (rows) => {
+    const ids = [...new Set(rows.map(orderIdOf).filter(Boolean))];
     if (!ids.length) return;
     if (ids.length > 50) return showToast('Clone up to 50 orders at a time.', 'error');
     if (!(await askConfirm({ title: `Clone ${ids.length} order${ids.length === 1 ? '' : 's'}?`, message: 'Each copy is a new order with the same customer, products and parcel, and a new order number ending -C1. It goes to Ready to ship; nothing is booked.', confirmLabel: 'Clone' }))) return;
@@ -390,9 +438,9 @@ export default function LiveTrack({ mobile }) {
     showToast(failed ? `${made.length} cloned, ${failed} failed: ${why}` : `${made.length} order${made.length === 1 ? '' : 's'} cloned: ${made.slice(0, 3).map((m) => m.orderNumber).join(', ')}${made.length > 3 ? '…' : ''}`, failed ? 'error' : undefined);
     load();
   };
-  const editSelected = async () => { const rows = await fullPicked(); if (rows.length === 1 && isUnassigned(rows[0])) setEditOrder(rows[0]); };
-  const cancelOrders = async () => {
-    const chosen = pickedList.filter(isUnassigned);
+  const cancelOrders = async () => cancelOrderRows(pickedList);
+  const cancelOrderRows = async (rows) => {
+    const chosen = rows.filter((r) => isUnassigned(r) && r.state !== 'cancelled');
     if (!chosen.length) return;
     if (!(await askConfirm({ title: 'Are you sure?', message: `Cancel ${chosen.length} order${chosen.length === 1 ? '' : 's'}? Nothing has been booked, so nothing is charged.`, confirmLabel: 'Yes, continue', danger: true }))) return;
     await runCancel({ shipmentIds: [], orderIds: chosen.map((r) => r.id) });
@@ -421,7 +469,7 @@ export default function LiveTrack({ mobile }) {
     setFixing(true); setFixReport(null);
     try {
       const rows = await readCorrections(file);
-      if (!rows) throw new Error('"NEXGO order ID" column not found. Upload the file downloaded from the Needs fixing tab.');
+      if (!rows) throw new Error('"NEXGO order ID" column not found. Upload the file downloaded from the Channel orders tab.');
       if (!rows.length) throw new Error('The file has no order rows.');
       if (rows.length > 500) throw new Error('Upload up to 500 orders at a time.');
       const byId = new Map((await fetchAll({ tab: 'failed', filters: EMPTY })).filter((o) => o.state === 'failed').map((o) => [o.nexgo_order_id, o]));
@@ -549,7 +597,7 @@ export default function LiveTrack({ mobile }) {
       {tab === 'failed' && (
         <div style={{ ...CARD, padding: '12px 14px', marginBottom: 12, boxShadow: 'none' }}>
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center' }}>
-            <div style={{ flex: '1 1 320px', fontSize: 12.5, color: T.TEXT_SECONDARY, lineHeight: 1.5 }}>These orders have no courier. Download the Excel file, correct what it flags (invalid mobile number, missing address, pincode, weight or size), then upload it to re-assign.</div>
+            <div style={{ flex: '1 1 320px', fontSize: 12.5, color: T.TEXT_SECONDARY, lineHeight: 1.5 }}>These orders have no courier. Fix one order at a time with its <b>Edit</b> button (invalid mobile number, missing address, pincode, weight or size) — saving also assigns a courier. For many orders at once, download the Excel file, correct what it flags, then upload it to re-assign.</div>
             <Btn onClick={() => downloadFailed('xlsx')}>Download Excel file</Btn>
             <Btn onClick={() => downloadFailed('csv')}>Download CSV file</Btn>
             <Btn primary disabled={fixing} onClick={() => fixInput.current?.click()}>{fixing ? 'Re-assigning…' : 'Upload corrected file'}</Btn>
@@ -570,7 +618,6 @@ export default function LiveTrack({ mobile }) {
           <b style={{ fontSize: 13, color: T.TEXT }}>{picked.size} selected</b>
           <Btn small onClick={() => fullPicked().then((rows) => copyText(rows.map((r) => r.awb).filter(Boolean).join('\n'), showToast, 'AWBs copied'))}>Copy AWBs</Btn>
           <Btn small loading={cloning} onClick={cloneSelected}>Clone order{picked.size === 1 ? '' : 's'}</Btn>
-          {picked.size === 1 && pickedList.every(isUnassigned) && <Btn small onClick={editSelected}>Edit order</Btn>}
           {pickedList.some(isUnassigned) && <><Btn small primary onClick={() => setChooser(pickedList.filter(isUnassigned))}>Choose courier</Btn><Btn small loading={!!cancelDlg?.running} onClick={cancelOrders}>Cancel orders</Btn></>}
           {pickedList.some((r) => !isUnassigned(r) && r.kind !== 'order') && <><Btn small onClick={async () => downloadManifest((await fullPicked()).filter((r) => !isUnassigned(r)), 'xlsx')}>Manifest (Excel)</Btn><Btn small onClick={async () => downloadManifest((await fullPicked()).filter((r) => !isUnassigned(r)), 'csv')}>Manifest (CSV)</Btn></>}
           <Btn small onClick={() => printSelected('label')}>Print labels</Btn>
@@ -609,12 +656,16 @@ export default function LiveTrack({ mobile }) {
                             <td style={CELL}><span style={{ fontFamily: T.MONO, fontSize: 12 }}>{r.nexgo_order_id}</span></td>
                             <td style={{ ...CELL, whiteSpace: 'nowrap' }}>{day(r.booked_at)}<small style={SUB}>{new Date(r.booked_at).toLocaleTimeString('en-IN', { hour: 'numeric', minute: '2-digit' })}</small></td>
                             <td style={{ ...CELL, whiteSpace: 'nowrap' }}>{r.payment_mode === 'cod' ? <><b style={{ color: '#6d28d9' }}>COD</b> {inr0(r.cod_amount_paise)}</> : <><b style={{ color: T.TEXT_SECONDARY }}>Prepaid</b> {inr0(r.subtotal_paise)}</>}</td>
-                            <td style={CELL}><b>{r.customer_name}</b><small style={SUB}>{r.customer_city} · {r.customer_pincode}</small></td>
+                            <td style={CELL}><b>{r.customer_name}</b><AddressPeek r={r} /><small style={SUB}>{r.customer_city} · {r.customer_pincode}</small></td>
                             <td style={CELL}>{r.courier_name ? <><b>{r.courier_name}</b><small style={SUB}>{r.service_name}</small></> : <span style={{ color: T.TEXT_MUTED }}>Not assigned</span>}</td>
                             <td style={CELL}>{r.awb ? <b style={{ fontFamily: T.MONO }}>{r.awb}</b> : <span style={{ color: T.TEXT_MUTED }}>—</span>}</td>
                             <td style={CELL}><span style={{ color: waTone(r.whatsapp_status), fontWeight: 650 }}>{WHATSAPP[r.whatsapp_status] || 'Not sent'}</span></td>
                             <td style={CELL}><Pill state={r.state} />{late && <small style={{ ...SUB, color: T.RED }}>Delayed · due {day(r.promised_delivery_at)}</small>}{(() => { const n = courierNote(r); return n ? <small style={{ ...SUB, color: n.tone, maxWidth: 190, whiteSpace: 'normal' }}>{n.text}</small> : null; })()}</td>
-                            <td style={CELL} onClick={(e) => e.stopPropagation()}><div style={{ display: 'flex', gap: 6 }}>{r.state === 'ready' && <Btn small primary onClick={() => setChooser([r])}>Book now</Btn>}<Btn small onClick={() => setSelectedId(r.id)}>{isUnassigned(r) ? 'Details' : 'Track'}</Btn>{r.awb && <Btn small onClick={() => openDocs('label', [r.id], showToast)}>Label</Btn>}</div></td>
+                            <td style={CELL} onClick={(e) => e.stopPropagation()}><div style={{ display: 'flex', gap: 6 }}>{r.state === 'ready' && <Btn small primary onClick={() => setChooser([r])}>Book now</Btn>}{r.state === 'ready' && <Btn small onClick={() => setEditOrder(r)}>Edit</Btn>}{r.state === 'failed' && <Btn small primary onClick={() => setEditOrder(r)}>Edit</Btn>}<Btn small onClick={() => setSelectedId(r.id)}>{isUnassigned(r) ? 'Details' : 'Track'}</Btn>{r.awb && <Btn small onClick={() => openDocs('label', [r.id], showToast)}>Label</Btn>}<RowMenu label={`More actions for ${r.order_number}`} items={[
+                              { label: 'Clone order', onClick: () => cloneRows([r]) },
+                              { label: 'Edit order', onClick: () => setEditOrder(r), disabled: !isUnassigned(r) || r.state === 'cancelled', hint: 'Only orders without a courier can be edited' },
+                              { label: 'Delete order', danger: true, onClick: () => cancelOrderRows([r]), disabled: !isUnassigned(r) || r.state === 'cancelled', hint: r.state === 'cancelled' ? 'Already cancelled' : 'Booked: cancel the shipment instead' },
+                            ]} /></div></td>
                           </tr>
                         );
                       })}
@@ -626,8 +677,30 @@ export default function LiveTrack({ mobile }) {
             )}
           </section>
           {chooser && <CourierChooser orders={chooser} onClose={() => setChooser(null)} onDone={async () => { setChooser(null); setSelectedId(null); setPicked(new Map()); await load(); }} />}
-          {editOrder && <OrderEditDialog order={editOrder} onClose={() => setEditOrder(null)} onSaved={() => { setEditOrder(null); setPicked(new Map()); showToast('Order updated.'); load(); }} />}
-          {selected && <Detail key={selected.id} shipment={selected} mobile={mobile} reload={load} onChoose={setChooser} onClose={() => setSelectedId(null)} />}
+          {editOrder && (
+            <OrderEditDialog
+              order={editOrder}
+              onClose={() => setEditOrder(null)}
+              onSaved={async () => {
+                const { id, state } = editOrder;
+                setEditOrder(null); setPicked(new Map()); setSelectedId(null);
+                // A fixed Channel orders order goes straight to by-priority courier booking, as the corrected-Excel path does; a Ready order just refreshes.
+                if (state === 'failed') {
+                  try {
+                    const { results } = await assignInBatches([id]);
+                    const a = results?.[0];
+                    if (a?.ok) showToast(`Order fixed and booked${a.awb ? ` · ${a.courier || ''} · ${a.awb}` : ''}`);
+                    else if (a) showToast(`Details saved, but no courier yet: ${a.error || 'no courier could take this order'}`, 'error');
+                    else showToast('Details saved. The courier booking is running; check Track in a minute.');
+                  } catch (e) {
+                    showToast(`Details saved, but courier booking could not be followed from here (${e instanceof ApiError ? e.message : 'connection problem'}). It continues on our servers; check Track in a minute.`, 'error', 10000);
+                  }
+                } else showToast('Order updated.');
+                await load();
+              }}
+            />
+          )}
+          {selected && <Detail key={selected.id} shipment={selected} mobile={mobile} reload={load} onChoose={setChooser} onEdit={setEditOrder} onClose={() => setSelectedId(null)} />}
         </div>
       )}
     </div>

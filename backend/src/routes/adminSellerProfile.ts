@@ -3,7 +3,11 @@ import argon2 from 'argon2';
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { z } from 'zod';
-import { db } from '../db/client.js';
+import type { PoolClient } from 'pg';
+import { db, withTransaction } from '../db/client.js';
+import { audit } from '../lib/audit.js';
+import { bookedDaySql } from '../lib/monthlyInvoices.js';
+import { notify } from '../lib/notify.js';
 import { requireAccountAdmin, requireCommercialAdmin, requireFinanceAdmin, requirePlatformAdmin } from '../lib/adminAuth.js';
 import { sessionCookieOptions } from '../lib/cookies.js';
 import { issueCsrfCookie, clearCsrfCookie } from '../lib/csrf.js';
@@ -42,6 +46,24 @@ const noteInput = z.object({
   reason: z.string().trim().min(3).max(300),
   idempotencyKey: z.string().min(8).max(100).optional(),
 });
+
+const arrearsPeriod = z.object({ from: z.string().date(), to: z.string().date() });
+const arrearsInput = arrearsPeriod.extend({
+  expectedDuePaise: z.number().int().positive(), // the figure the admin saw: a changed one is refused, never silently charged
+  alreadyCollectedPaise: z.number().int().min(0),
+  chargePaise: z.number().int().min(0),
+  reason: z.string().trim().min(10).max(1000),
+  approvedBy: z.string().trim().min(2).max(120),
+});
+
+/** 18% GST never taken at booking: live parcels of the period (India booking dates) whose booking debit carries no GST. */
+async function gstArrears(client: PoolClient | typeof db, sellerId: string, from: string, to: string) {
+  const r = (await client.query<{ n: number; due: string }>(
+    `SELECT count(*)::int AS n, COALESCE(sum(round(s.shipping_charge_paise * 0.18)), 0)::bigint AS due
+       FROM shipments s JOIN wallet_entries w ON w.seller_id = s.seller_id AND w.reference_type = 'shipment' AND w.entry_type = 'debit' AND w.reference_id = s.id::text
+      WHERE s.seller_id = $1 AND s.state <> 'cancelled' AND w.gst_paise IS NULL AND ${bookedDaySql('s.booked_at')} BETWEEN $2 AND $3`, [sellerId, from, to])).rows[0];
+  return { parcels: r.n, duePaise: Number(r.due) };
+}
 
 export async function impersonationContext(token: string | undefined) {
   if (!token) return null;
@@ -149,7 +171,7 @@ export async function adminSellerProfileRoutes(app: FastifyInstance) {
     const card = await db.query(`SELECT id, name, effective_from FROM rate_cards WHERE seller_id = $1 AND state = 'active' ORDER BY effective_from DESC, created_at DESC LIMIT 1`, [sellerId]);
     if (!card.rows[0]) return { card: null, rates: [] };
     const rates = await db.query(
-      `SELECT cp.name AS provider_name, cs.display_name AS service_name, r.zone_code, r.min_weight_g, r.overweight_mode, r.base_weight_g, r.base_price_paise, r.additional_weight_g, r.additional_price_paise,
+      `SELECT cp.name AS provider_name, cs.display_name AS service_name, r.zone_code, r.min_weight_g, r.base_weight_g, r.base_price_paise, r.additional_weight_g, r.additional_price_paise,
               r.cod_fee_paise, r.cod_percent_bps, r.rto_base_price_paise, r.rto_additional_price_paise
        FROM rate_card_rates r JOIN courier_services cs ON cs.id = r.service_id JOIN courier_providers cp ON cp.id = cs.provider_id
        WHERE r.rate_card_id = $1 ORDER BY cp.name, cs.display_name, r.zone_code, r.min_weight_g`,
@@ -186,7 +208,7 @@ export async function adminSellerProfileRoutes(app: FastifyInstance) {
        WHERE cs.is_active ORDER BY cp.name, cs.display_name`, [sellerId]);
     const card = await db.query(`SELECT id, name, effective_from FROM rate_cards WHERE seller_id = $1 AND state = 'active' ORDER BY effective_from DESC, created_at DESC LIMIT 1`, [sellerId]);
     const rates = card.rows[0] ? (await db.query(
-      `SELECT service_id, zone_code, min_weight_g, overweight_mode, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, cod_percent_bps, fuel_surcharge_bps, rto_base_price_paise, rto_additional_price_paise
+      `SELECT service_id, zone_code, min_weight_g, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, cod_percent_bps, fuel_surcharge_bps, rto_base_price_paise, rto_additional_price_paise
        FROM rate_card_rates WHERE rate_card_id = $1 ORDER BY service_id, min_weight_g, zone_code`, [card.rows[0].id])).rows : [];
     return { seller: seller.rows[0], services: services.rows, card: card.rows[0] ?? null, rates };
   });
@@ -217,8 +239,8 @@ export async function adminSellerProfileRoutes(app: FastifyInstance) {
         `INSERT INTO rate_cards (seller_id, name, state, effective_from, created_by) VALUES ($1, $2, 'active', now(), $3) RETURNING id`,
         [sellerId, `${source.rows[0].name} (assigned)`, request.adminPrincipal!.userId]);
       await client.query(
-        `INSERT INTO rate_card_rates (rate_card_id, service_id, zone_code, min_weight_g, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, fuel_surcharge_bps, cod_percent_bps, rto_base_price_paise, rto_additional_price_paise, overweight_mode)
-         SELECT $1, service_id, zone_code, min_weight_g, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, fuel_surcharge_bps, cod_percent_bps, rto_base_price_paise, rto_additional_price_paise, overweight_mode
+        `INSERT INTO rate_card_rates (rate_card_id, service_id, zone_code, min_weight_g, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, fuel_surcharge_bps, cod_percent_bps, rto_base_price_paise, rto_additional_price_paise)
+         SELECT $1, service_id, zone_code, min_weight_g, base_weight_g, base_price_paise, additional_weight_g, additional_price_paise, cod_fee_paise, fuel_surcharge_bps, cod_percent_bps, rto_base_price_paise, rto_additional_price_paise
          FROM rate_card_rates WHERE rate_card_id = $2`,
         [card.rows[0].id, sourceRateCardId]);
       await client.query(
@@ -256,6 +278,44 @@ export async function adminSellerProfileRoutes(app: FastifyInstance) {
       await client.query('COMMIT');
       return { ok: true, replay: !!dup.rows[0], walletBalancePaise: Number(balance.rows[0].b) };
     } catch (error) { await client.query('ROLLBACK'); throw error; } finally { client.release(); }
+  });
+
+  // --- GST on parcels booked before wallet debits carried it: what is owed, and the permanent record of each decision (migration 0093) ---
+  app.get('/v1/admin/sellers/:sellerId/gst-arrears', { preHandler: [requirePlatformAdmin, requireFinanceAdmin] }, async (request) => {
+    const sellerId = sellerParam(request); const { from, to } = arrearsPeriod.parse(request.query);
+    const [due, decisions, notes] = await Promise.all([
+      gstArrears(db, sellerId, from, to),
+      db.query(`SELECT d.id, d.period_start::text, d.period_end::text, d.parcel_count, d.gst_due_paise, d.already_collected_paise, d.charged_paise, d.waived_paise, d.reason, d.approved_by, d.decided_at, u.email AS decided_by
+                  FROM gst_arrears_decisions d JOIN users u ON u.id = d.decided_by WHERE d.seller_id = $1 ORDER BY d.decided_at DESC`, [sellerId]),
+      db.query(`SELECT created_at, amount_paise, description FROM wallet_entries WHERE seller_id = $1 AND reference_type = 'debit_note' ORDER BY created_at DESC LIMIT 100`, [sellerId]),
+    ]);
+    return { ...due, decisions: decisions.rows, debitNotes: notes.rows };
+  });
+
+  app.post('/v1/admin/sellers/:sellerId/gst-arrears', { preHandler: [requirePlatformAdmin, requireFinanceAdmin] }, async (request, reply) => {
+    const sellerId = sellerParam(request); const input = arrearsInput.parse(request.body);
+    const fail = (statusCode: number, message: string) => Object.assign(new Error(message), { statusCode });
+    const id = await withTransaction(async (client) => {
+      // The wallet lock also makes decisions one at a time per seller, so a double click cannot pass the overlap check twice.
+      await client.query('SELECT pg_advisory_xact_lock(hashtextextended($1::text, 0))', [`wallet:${sellerId}`]);
+      const overlap = (await client.query('SELECT period_start::text AS s, period_end::text AS e FROM gst_arrears_decisions WHERE seller_id = $1 AND period_start <= $3::date AND period_end >= $2::date LIMIT 1', [sellerId, input.from, input.to])).rows[0];
+      if (overlap) throw fail(409, `A decision for ${overlap.s} to ${overlap.e} is already recorded. Choose dates outside it.`);
+      const { parcels, duePaise } = await gstArrears(client, sellerId, input.from, input.to);
+      if (!duePaise) throw fail(422, 'No uncollected GST in these dates.');
+      if (duePaise !== input.expectedDuePaise) throw fail(409, 'The amount has changed since you opened this. Check the new figure and save again.');
+      if (input.alreadyCollectedPaise + input.chargePaise > duePaise) throw fail(422, 'Already collected plus the amount to charge is more than the GST due.');
+      const row = (await client.query<{ id: string }>(
+        `INSERT INTO gst_arrears_decisions (seller_id, period_start, period_end, parcel_count, gst_due_paise, already_collected_paise, charged_paise, reason, approved_by, decided_by)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id`,
+        [sellerId, input.from, input.to, parcels, duePaise, input.alreadyCollectedPaise, input.chargePaise, input.reason, input.approvedBy, request.adminPrincipal!.userId])).rows[0];
+      if (input.chargePaise > 0) await client.query(
+        `INSERT INTO wallet_entries (seller_id, entry_type, amount_paise, gst_paise, reference_type, reference_id, idempotency_key, description) VALUES ($1,'debit',$2,$2,'gst_arrears',$3,$4,$5)`,
+        [sellerId, input.chargePaise, row.id, `gst-arrears:${row.id}`, `18% GST on ${parcels} parcels booked ${input.from} to ${input.to}, not charged at booking`]);
+      await audit(client, { sellerId, actorUserId: request.adminPrincipal!.userId, action: 'gst_arrears.decided', targetType: 'gst_arrears_decision', targetId: row.id, requestId: request.id, metadata: { ...input, parcels } });
+      return row.id;
+    });
+    if (input.chargePaise > 0) await notify(sellerId, { kind: 'wallet', title: 'GST on earlier parcels', body: `₹${(input.chargePaise / 100).toFixed(2)} was debited: 18% GST on parcels booked ${input.from} to ${input.to}, which was not charged at booking.`, screen: 'wallet', entityId: id, dedupeKey: `gst-arrears:${id}` });
+    return reply.code(201).send({ id });
   });
 
   // --- Pincode access: block pincodes for one seller (optionally one courier) -

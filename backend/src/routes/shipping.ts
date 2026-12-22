@@ -2,8 +2,9 @@ import type { FastifyInstance, FastifyRequest } from 'fastify';
 import type { PoolClient } from 'pg';
 import { z } from 'zod';
 import { withSellerTransaction } from '../db/client.js';
-import { calculateRate, calculateRateForMode, paiseToAmount, volumetricWeightG, type RateRow } from '../lib/money.js';
+import { calculateRate, paiseToAmount, volumetricWeightG, type RateRow } from '../lib/money.js';
 import { laneZone, ZONE_LABEL } from '../lib/zone.js';
+import { orderLane } from '../lib/orderLane.js';
 import { deliveryWindow, serviceabilityReason, type PincodeInfo } from '../lib/serviceability.js';
 import { requireSeller } from './seller.js';
 
@@ -20,6 +21,8 @@ const quoteInput = z.object({
   lengthMm: z.number().int().min(10).max(5_000).optional(),
   widthMm: z.number().int().min(10).max(5_000).optional(),
   heightMm: z.number().int().min(10).max(5_000).optional(),
+  // An existing order: lane, billed weight, payment mode and COD value are read from it exactly as booking reads them (the fields above are ignored).
+  orderId: z.string().uuid().optional(),
 });
 const serviceabilityInput = z.object({ pickupPincode: pincode, deliveryPincode: pincode, weightG: z.number().int().min(1).max(50_000), paymentMode: z.enum(['prepaid', 'cod']).optional(), orderValue: z.number().min(0).max(10_000_000).default(0) });
 
@@ -29,7 +32,7 @@ type OptionRow = {
   account_mode: 'platform' | 'seller_owned'; cod_enabled: boolean;
   base_weight_g: number | null; base_price_paise: number | null; additional_weight_g: number | null; additional_price_paise: number | null; cod_fee_paise: number | null; fuel_surcharge_bps: number | null;
   cod_percent_bps: number | null; rto_base_price_paise: number | null; rto_additional_price_paise: number | null;
-  blocked: boolean; has_allow: boolean; allow_match: boolean; refused_reason: string | null;
+  not_mapped?: boolean; blocked: boolean; has_allow: boolean; allow_match: boolean; refused_reason: string | null;
 };
 
 async function pincodeInfo(client: PoolClient, code?: string): Promise<PincodeInfo | null> {
@@ -42,14 +45,15 @@ async function loadOptions(client: PoolClient, sellerId: string, destination: st
   const result = await client.query<OptionRow>(
     `SELECT cp.code AS provider_code, cp.name AS provider_name, cp.supports_cod, cs.code AS service_code, cs.display_name AS service_name, cs.service_type,
             cs.typical_delivery_days, cs.max_delivery_days, cs.serves_oda, cs.delivery_tagline, sca.account_mode, sca.cod_enabled,
-            rcr.base_weight_g, rcr.base_price_paise, rcr.additional_weight_g, rcr.additional_price_paise, rcr.cod_fee_paise, rcr.fuel_surcharge_bps, rcr.cod_percent_bps, rcr.rto_base_price_paise, rcr.rto_additional_price_paise, rcr.overweight_mode,
+            rcr.base_weight_g, rcr.base_price_paise, rcr.additional_weight_g, rcr.additional_price_paise, rcr.cod_fee_paise, rcr.fuel_surcharge_bps, rcr.cod_percent_bps, rcr.rto_base_price_paise, rcr.rto_additional_price_paise,
             (EXISTS (SELECT 1 FROM courier_pincode_rules r WHERE r.service_id = cs.id AND r.rule_type = 'blocked' AND $4 LIKE r.destination_prefix || '%') OR EXISTS (SELECT 1 FROM seller_pincode_blocks sb WHERE sb.seller_id = sca.seller_id AND (sb.service_id IS NULL OR sb.service_id = cs.id) AND sb.pincode = $4) OR EXISTS (SELECT 1 FROM platform_pincode_blocks pb WHERE pb.pincode = $4)) AS blocked,
-            (SELECT r.reason FROM courier_lane_refusals r WHERE r.service_id = cs.id AND r.destination_pincode = $4 AND r.pickup_pincode = $5 AND r.refused_at > now() - interval '24 hours') AS refused_reason,
+            (SELECT r.reason FROM courier_lane_refusals r WHERE r.service_id = cs.id AND r.destination_pincode = $4 AND r.pickup_pincode = $5 AND r.refused_at > now() - interval '24 hours' AND (r.refused_weight_g IS NULL OR $3 >= r.refused_weight_g)) AS refused_reason,
+            (cp.aggregator IS NOT NULL AND cs.external_service_id IS NULL) AS not_mapped,
             EXISTS (SELECT 1 FROM courier_pincode_rules r WHERE r.service_id = cs.id AND r.rule_type = 'allowed') AS has_allow,
             EXISTS (SELECT 1 FROM courier_pincode_rules r WHERE r.service_id = cs.id AND r.rule_type = 'allowed' AND $4 LIKE r.destination_prefix || '%') AS allow_match
      FROM seller_courier_access sca
      JOIN courier_services cs ON cs.id = sca.service_id AND cs.is_active
-     JOIN courier_providers cp ON cp.id = cs.provider_id AND cp.integration_state = 'live' AND (cp.aggregator IS NULL OR cs.external_service_id IS NOT NULL)
+     JOIN courier_providers cp ON cp.id = cs.provider_id AND cp.integration_state = 'live'
      LEFT JOIN LATERAL (
        SELECT id FROM rate_cards WHERE seller_id = sca.seller_id AND state = 'active' AND effective_from <= now() AND (effective_to IS NULL OR effective_to > now())
        ORDER BY effective_from DESC LIMIT 1
@@ -59,6 +63,8 @@ async function loadOptions(client: PoolClient, sellerId: string, destination: st
        ORDER BY (r.zone_code = $2) DESC, r.min_weight_g DESC LIMIT 1
      ) rcr ON true
      WHERE sca.seller_id = $1 AND sca.state = 'enabled'
+       -- assigned = priced on the seller's current rate card; access left switched on for a courier the admin removed from the card is not an offer
+       AND EXISTS (SELECT 1 FROM rate_card_rates x WHERE x.rate_card_id = card.id AND x.service_id = sca.service_id)
      ORDER BY cp.name, cs.display_name`,
     [sellerId, zoneCode, chargeableG, destination, pickup ?? ''],
   );
@@ -67,10 +73,10 @@ async function loadOptions(client: PoolClient, sellerId: string, destination: st
 
 function describe(row: OptionRow, dest: PincodeInfo | null, pickup: PincodeInfo | null, chargeableG: number, cod: boolean, orderValuePaise = 0) {
   const hasRate = row.base_price_paise !== null;
-  const reason = serviceabilityReason({ blocked: row.blocked, hasAllow: row.has_allow, allowMatch: row.allow_match, servesOda: row.serves_oda, courierCod: row.cod_enabled && row.supports_cod, hasRate }, dest, cod)
+  const reason = (row.not_mapped ? 'Not set up for booking yet. It will be available soon.' : null) ?? serviceabilityReason({ blocked: row.blocked, hasAllow: row.has_allow, allowMatch: row.allow_match, servesOda: row.serves_oda, courierCod: row.cod_enabled && row.supports_cod, hasRate }, dest, cod)
     ?? (row.refused_reason ? 'Not available on this lane right now (the courier network refused it recently)' : null);
   const codAvailable = row.cod_enabled && row.supports_cod && (dest?.cod_available ?? true);
-  const pricing = hasRate ? calculateRateForMode(row as unknown as RateRow & { overweight_mode?: string | null }, chargeableG, cod, orderValuePaise) : null;
+  const pricing = hasRate ? calculateRate(row as unknown as RateRow, chargeableG, cod, orderValuePaise) : null;
   const window = deliveryWindow({ typical: row.typical_delivery_days, max: row.max_delivery_days }, dest, pickup);
   return {
     provider: { code: row.provider_code, name: row.provider_name },
@@ -78,7 +84,6 @@ function describe(row: OptionRow, dest: PincodeInfo | null, pickup: PincodeInfo 
     accountMode: row.account_mode,
     serviceable: reason === null,
     reason,
-    parts: pricing?.parts ?? 1, // more than 1 = the rate card ships this weight as separate parcels, each charged on its own
     codAvailable,
     // The fee this courier would charge for COD: the priced amount on a COD parcel, otherwise its flat fee (shown as "COD available (₹x)").
     codFee: paiseToAmount(cod ? (pricing?.codFeePaise ?? 0) : (row.cod_fee_paise ?? 0)),
@@ -101,6 +106,7 @@ export async function shippingRoutes(app: FastifyInstance) {
          JOIN courier_services cs ON cs.id = sca.service_id AND cs.is_active
          JOIN courier_providers cp ON cp.id = cs.provider_id AND cp.integration_state = 'live' AND (cp.aggregator IS NULL OR cs.external_service_id IS NOT NULL)
          WHERE sca.seller_id = $1 AND sca.state = 'enabled'
+           AND EXISTS (SELECT 1 FROM rate_card_rates x WHERE x.service_id = sca.service_id AND x.rate_card_id = (SELECT id FROM rate_cards WHERE seller_id = $1 AND state = 'active' AND effective_from <= now() AND (effective_to IS NULL OR effective_to > now()) ORDER BY effective_from DESC LIMIT 1))
          ORDER BY cp.name, cs.display_name`, [sellerId]);
       return { items: result.rows };
     });
@@ -110,14 +116,18 @@ export async function shippingRoutes(app: FastifyInstance) {
   app.post('/v1/shipping/quotes', { preHandler: requireSeller }, async (request: FastifyRequest) => {
     const input = quoteInput.parse(request.body);
     const { sellerId } = request.principal!;
-    const isCod = input.paymentMode === 'cod';
     const volumetricG = input.lengthMm && input.widthMm && input.heightMm ? volumetricWeightG(input.lengthMm, input.widthMm, input.heightMm) : 0;
-    const chargeableG = Math.max(input.weightG, volumetricG);
     return withSellerTransaction(sellerId, async (client) => {
+      const order = input.orderId ? await orderLane(client, sellerId, input.orderId) : null;
+      if (input.orderId && !order) throw Object.assign(new Error('Order not found'), { statusCode: 404 });
+      if (order) Object.assign(input, { destinationPincode: order.destinationPincode, pickupPincode: order.pickupPincode, paymentMode: order.isCod ? 'cod' : 'prepaid' });
+      const isCod = input.paymentMode === 'cod';
+      const chargeableG = order ? order.weightG : Math.max(input.weightG, volumetricG);
+      const orderValuePaise = order ? order.codValuePaise : Math.round(input.orderValue * 100);
       const [dest, pickup] = await Promise.all([pincodeInfo(client, input.destinationPincode), pincodeInfo(client, input.pickupPincode)]);
-      const zone = pickup && dest ? laneZone(pickup, dest) : input.zoneCode;
+      const zone = order ? order.zone : pickup && dest ? laneZone(pickup, dest) : input.zoneCode;
       const rows = await loadOptions(client, sellerId, input.destinationPincode, zone, chargeableG, input.pickupPincode);
-      const options = rows.map((row) => describe(row, dest, pickup, chargeableG, isCod, Math.round(input.orderValue * 100)));
+      const options = rows.map((row) => describe(row, dest, pickup, chargeableG, isCod, orderValuePaise));
       const quotes = options.filter((o) => o.serviceable && o.price).sort((a, b) => a.price!.total - b.price!.total);
       const fastest = quotes.reduce<typeof quotes[number] | null>((best, q) => (!best || q.tat.minDays < best.tat.minDays || (q.tat.minDays === best.tat.minDays && q.price!.total < best.price!.total) ? q : best), null);
       const tagged = quotes.map((q, i) => ({ ...q, tags: [...(i === 0 ? ['cheapest'] : []), ...(q === fastest ? ['fastest'] : [])] }));

@@ -5,6 +5,8 @@ export type BookingDetails = {
   undone?: number;
   /** The courier's own id for the chosen service (courier_services.external_service_id). */
   externalServiceId: string | null;
+  /** Ids of the same courier company's other products (same mode), lightest first: used when the chosen product refuses the parcel for its weight. */
+  heavierServiceIds?: string[];
   /** The courier-side pickup address for this warehouse, once one exists (courier_pickup_hubs). */
   pickupHubId: string | null;
   warehouse: { id: string; name: string; contactName: string; phone: string; email: string | null; address1: string; address2: string | null; city: string; state: string; pincode: string };
